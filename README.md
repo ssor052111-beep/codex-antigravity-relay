@@ -1,0 +1,88 @@
+# Codex Antigravity Relay
+
+**Codex 和 Antigravity 任务接力**
+
+用桌面快捷键在 Codex 和 Antigravity 之间接续同一个项目。Agent Relay 读取已保存在本机的会话，整理交接内容并复制到剪贴板。打开另一个 Agent，粘贴后即可从当前任务继续。
+
+Agent Relay is a local Linux tool for handing off coding sessions between Codex and Antigravity.
+
+## 安装
+
+需要 Linux、Python 3.8 或更新版本、Git，以及和桌面会话匹配的剪贴板工具。图形会话选择器使用 `zenity`，桌面通知使用可选的 `notify-send`。
+
+在 Ubuntu 或 Debian 的 X11 桌面，可安装这些依赖：
+
+```sh
+sudo apt install python3 git zenity xclip libnotify-bin
+```
+
+在 Wayland 桌面安装 `wl-clipboard` 以提供 `wl-copy`。目前实测环境是 Linux GNOME/X11，Wayland 支持尚未实测。
+
+从 GitHub 仓库首页选择 **Code → Download ZIP** 并解压，也可以用该页面的 HTTPS 地址克隆仓库。进入下载的目录后运行：
+
+```sh
+chmod +x agent-relay
+./agent-relay --help
+```
+
+## 第一次交接
+
+下面以 `/home/you/projects/demo` 为示例。换成你已经在 Codex 中打开并有本地会话的项目目录。
+
+```sh
+./agent-relay /home/you/projects/demo --pick --print
+```
+
+在列表里选择原来的 Codex 会话。终端会显示交接预览。去掉 `--print` 就会复制到剪贴板。在 Antigravity 打开同一个项目和 Git 工作树，将交接内容粘贴到新对话并发送。
+
+反向操作时，在命令后加上 `--source antigravity`，然后把内容粘贴到 Codex。部分 Antigravity 会话没有工作目录信息，请在选择窗口确认会话标题和目标目录。
+
+## 绑定快捷键
+
+在 GNOME 打开 **设置 → 键盘 → 查看和自定义快捷键 → 自定义快捷键**，分别添加两个命令。把命令里的脚本和项目路径换成自己的绝对路径，并为每个方向设置一个空闲的组合键。
+
+**Codex → Antigravity**
+
+```sh
+"/home/you/tools/agent-relay/agent-relay" "/home/you/projects/demo" --source codex --pick --notify
+```
+
+**Antigravity → Codex**
+
+```sh
+"/home/you/tools/agent-relay/agent-relay" "/home/you/projects/demo" --source antigravity --pick --notify
+```
+
+日常使用时，按快捷键、选会话、切到另一个 Agent 粘贴。上次成功复制的会话会排在列表最前。每条快捷键绑定一个项目目录，可以为常用项目分别配置。
+
+## 交接内容和历史回查
+
+一次交接包含最后一条用户请求、最近十条消息、当前 Git 状态，以及从较早用户消息中选出的初始请求和最多六条可能涉及约束或决定的原话。筛选依赖措辞。遇到前后冲突的要求时，核对后续消息。
+
+交接末尾带有本地回查命令。接手的 Agent 可以把其中的“关键词”换成具体词，搜索所选会话。搜索返回最近十二条命中的片段。例如：
+
+```sh
+./agent-relay /home/you/projects/demo --source antigravity --list
+./agent-relay /home/you/projects/demo --source antigravity --session SESSION_ID --print
+./agent-relay /home/you/projects/demo --source antigravity --session SESSION_ID --search '登录接口'
+```
+
+Codex 的记录来自 `${CODEX_HOME:-~/.codex}/sessions`。Antigravity 的记录来自 `~/.gemini/antigravity/conversation_summaries.db` 的本地搜索索引，也可用 `AGENT_RELAY_ANTIGRAVITY_DB` 指定数据库路径。若提示索引尚未包含最新请求，等 Antigravity 更新索引后重试。
+
+Agent Relay 在本地运行，无需 API 密钥。粘贴的内容可能包含项目路径和私有对话，发送前可以在接收方输入框检查。当前支持 Codex 和 Antigravity 中已保存的消息，工具输出和模型内部上下文缓存不在交接范围内。
+
+## 卸载
+
+删除自己添加的桌面快捷键，然后移除下载的项目目录。若要清除上次会话选择记录，可删除 `${XDG_STATE_HOME:-~/.local/state}/agent-relay`。
+
+## 测试
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+```
+
+测试覆盖会话选择、取消、索引滞后、会话日志写入中断、早期约束提取和关键词回查，使用临时仓库和模拟会话数据。
+
+## 许可证
+
+[MIT](LICENSE)

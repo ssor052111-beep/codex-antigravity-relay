@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Prepare a clipboard handoff from an on-disk agent session."""
+import argparse
+import hashlib
+from collections import deque
+import json
+import os
+from pathlib import Path
+import sqlite3
+from contextlib import closing
+import shlex
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+
+
+def records(path):
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and isinstance(record.get("payload"), dict):
+                yield record
+
+
+def git(path, *args):
+    return subprocess.run(
+        ["git", "-C", str(path), *args], capture_output=True, text=True,
+        errors="replace", timeout=10,
+    )
+
+
+def workspace(path):
+    result = git(path, "rev-parse", "--show-toplevel")
+    return Path(result.stdout.strip()).resolve() if result.returncode == 0 else path
+
+
+def sessions(home, project):
+    for path in (home / "sessions").rglob("rollout-*.jsonl"):
+        try:
+            record = next(records(path), {})
+            metadata = record.get("payload", {})
+            if record.get("type") != "session_meta" or not metadata.get("cwd"):
+                continue
+            cwd = Path(metadata["cwd"]).resolve()
+            if (cwd == project or project in cwd.parents) and workspace(cwd) == project:
+                yield path.stat().st_mtime_ns, path, metadata["id"]
+        except (OSError, KeyError):
+            continue
+
+
+def codex_messages(path):
+    for record in records(path):
+        item = record["payload"]
+        role = item.get("role")
+        if record.get("type") != "response_item" or item.get("type") != "message":
+            continue
+        if role not in ("user", "assistant"):
+            continue
+        content = "\n".join(
+            part["text"] for part in item.get("content", [])
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ).strip()
+        if not content or content.startswith(("# AGENTS.md instructions", "<environment_context>")):
+            continue
+        yield role, content
+
+
+CONSTRAINT = re.compile(
+    r"必须|不要|禁止|保留|兼容|决定|改为|取消|撤销|不再|改用|"
+    r"\b(must|never|keep|preserve|compatible|decided|instead|supersede)\b", re.I
+)
+
+
+def select_context(events):
+    latest = ""
+    recent = deque()
+    first_request = ""
+    early_rules = []
+    later_rules = deque(maxlen=4)
+    for role, message in events:
+        if role == "user":
+            latest = message
+        recent.append((role, message))
+        if len(recent) <= 10:
+            continue
+        old_role, old_message = recent.popleft()
+        if old_role != "user":
+            continue
+        if not first_request:
+            first_request = format_message(old_role, old_message)
+        for line in old_message.splitlines():
+            match = CONSTRAINT.search(line)
+            if match:
+                quote = line[max(0, match.start()-140):match.end()+280].strip()
+                if quote not in early_rules and quote not in later_rules:
+                    if len(early_rules) < 2:
+                        early_rules.append(quote)
+                    else:
+                        later_rules.append(quote)
+                break
+    older = [first_request] if first_request else []
+    older.extend(q for q in [*early_rules, *later_rules] if q not in first_request)
+    return latest, older, [format_message(*item) for item in recent]
+
+
+def search_history(events, query):
+    hits = deque(maxlen=12)
+    pattern = re.compile(re.escape(query), re.I)
+    for number, (role, message) in enumerate(events, 1):
+        match = pattern.search(message)
+        if match:
+            start, end = match.span()
+            hits.append(f"[{number}] {role}: " + message[max(0, start-240):end+440])
+    print("\n\n".join(hits) or "本会话没有匹配的消息。")
+
+
+def format_message(role, content):
+    if len(content) > 1100:
+        content = content[:550] + "\n[…已截断…]\n" + content[-550:]
+    return f"{role}: {content}"
+
+
+def indexed_messages(role, offsets, body):
+    positions = json.loads(offsets or "[]")
+    raw = (body or "").encode("utf-8")
+    ends = [offset for _, offset in positions[1:]] + [len(raw)]
+    for (step, start), end in zip(positions, ends):
+        if not 0 <= start <= end <= len(raw):
+            raise ValueError("Antigravity 搜索索引中的消息位置无效。")
+        message = raw[start:end].decode("utf-8").strip()
+        if message:
+            yield step, role, message
+
+
+def antigravity_messages(connection, session):
+    summary = connection.execute(
+        """SELECT last_user_input_step_index FROM conversation_summaries
+           WHERE conversation_id = ?""", (session,),
+    ).fetchone()
+    if summary is None:
+        raise ValueError("找不到该 Antigravity 会话。请用 --list 查找会话 ID。")
+
+    events = {}
+    chunks = connection.execute(
+        """SELECT user_step_byte_offsets, user_body, agent_step_byte_offsets, agent_body
+           FROM conversations_fts WHERE conversation_id = ?
+           ORDER BY CAST(chunk_index AS INTEGER) DESC""", (session,),
+    )
+    for user_offsets, user_body, agent_offsets, agent_body in chunks:
+        for role, offsets, body in (
+            ("user", user_offsets, user_body), ("assistant", agent_offsets, agent_body),
+        ):
+            for step, message_role, message in indexed_messages(role, offsets, body):
+                events.setdefault((step, message_role), message)
+
+    ordered = sorted(events.items())
+    requests = [(step, message) for (step, role), message in ordered if role == "user"]
+    if not requests:
+        raise ValueError("Antigravity 的本地搜索索引还没有这条会话的用户消息。")
+    last_step, _ = requests[-1]
+    if last_step < summary[0]:
+        raise ValueError("Antigravity 搜索索引尚未包含最新用户请求。稍后重试。")
+    return [(role, message) for (_, role), message in ordered]
+
+
+def selection_path(project, source):
+    root = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state")
+    key = hashlib.sha256(os.fsencode(project)).hexdigest()
+    return root / "agent-relay" / f"{source}-{key}"
+
+
+def choose_session(rows, source, project, state):
+    if not rows:
+        raise ValueError("没有可选择的本地会话。")
+    if not shutil.which("zenity"):
+        raise ValueError("会话选择窗口需要 zenity。也可以用 --list 和 --session ID。")
+    previous = state.read_text().strip() if state.is_file() else ""
+    if previous:
+        rows = sorted(rows, key=lambda row: row[0] != previous)
+    command = [
+        "zenity", "--list", "--title=Agent Relay", "--width=820", "--height=450",
+        f"--text=目标工作目录：{project}\n上次成功交接的会话排在最前。",
+        "--column=ID", "--column=来源", "--column=会话", "--column=更新时间",
+        "--hide-column=1", "--print-column=1", "--",
+    ]
+    for session, updated, title in rows[:50]:
+        command.extend((session, source, title, updated))
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode == 1 and not result.stderr.strip():
+        return None
+    if result.returncode:
+        raise ValueError("无法打开会话选择窗口。请从桌面快捷键启动。")
+    selected = result.stdout.strip()
+    if selected not in {row[0] for row in rows[:50]}:
+        raise ValueError("选择器返回了未知的会话 ID。")
+    return selected
+
+
+def remember_session(state, session):
+    state.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=state.parent, delete=False) as temporary:
+        path = Path(temporary.name)
+    try:
+        path.write_text(session + "\n")
+        path.replace(state)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def read_antigravity(args, project, state):
+    database = Path(os.getenv("AGENT_RELAY_ANTIGRAVITY_DB") or
+                    Path.home() / ".gemini/antigravity/conversation_summaries.db")
+    try:
+        with closing(sqlite3.connect(database.expanduser().resolve().as_uri() + "?mode=ro",
+                                     uri=True, timeout=2)) as connection:
+            if args.list or args.pick:
+                rows = connection.execute(
+                    """SELECT conversation_id, last_modified_time, title
+                       FROM conversation_summaries WHERE COALESCE(parent_conversation_id, '') = ''
+                       ORDER BY last_modified_time DESC"""
+                )
+                rows = [(session, updated, " ".join(title.split()) or "无标题")
+                        for session, updated, title in rows]
+                if args.list:
+                    for session, updated, title in rows:
+                        print(f"{session}\t{updated}\t{title}")
+                    return None
+                args.session = choose_session(rows, "Antigravity", project, state)
+                if args.session is None:
+                    return None
+            if not args.session:
+                raise ValueError("反向交接需要 --session ID。先用 --source antigravity --list 查找。")
+            connection.execute("BEGIN")
+            return antigravity_messages(connection, args.session)
+    except sqlite3.Error as error:
+        raise ValueError(f"无法读取 Antigravity 本地搜索索引：{error}") from error
+
+
+def make_prompt(project, request, older, messages):
+    if not request:
+        raise ValueError("此会话里没有找到已保存的用户请求。")
+    result = git(project, "status", "--short", "--branch")
+    status = result.stdout.rstrip() if result.returncode == 0 else "无可用 Git 状态"
+    sections = [
+        "继续这个项目中断的任务。先核对工作目录和最新改动，然后从未完成的步骤继续。"
+        "以下历史仅用于恢复上下文。只有实际验证过的结果才能视为完成。",
+        f"工作目录：{project}",
+        f"最后一条用户请求：\n{request[:5000]}",
+        f"生成时的 Git 状态：\n{status[:3500]}",
+        "最近保存的对话（可能包含尚未落实的计划）：\n" + "\n\n".join(messages),
+    ]
+    if older:
+        sections.insert(-1, "较早的用户原话（若后续有修改，以较新的要求为准）：\n" + "\n".join(older))
+    return "\n\n".join(sections) + "\n"
+
+
+def copy(prompt):
+    if os.getenv("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        command = ["wl-copy"]
+    elif os.getenv("DISPLAY") and shutil.which("xclip"):
+        command = ["xclip", "-selection", "clipboard"]
+    else:
+        raise ValueError("找不到桌面剪贴板。Wayland 需要 wl-copy，X11 需要 xclip。可用 --print 预览。")
+    # The clipboard owner can stay alive after the command returns.
+    subprocess.run(command, input=prompt, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+
+def notify(message):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "Agent Relay", message], check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("project", type=Path)
+    parser.add_argument("--source", choices=("codex", "antigravity"), default="codex")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--session", help="Exact session ID from --list")
+    selection.add_argument("--list", action="store_true", help="List matching session IDs")
+    selection.add_argument("--pick", action="store_true", help="Choose a session in a desktop dialog")
+    parser.add_argument("--print", action="store_true", dest="preview", help="Print without copying")
+    parser.add_argument("--notify", action="store_true", help="Show desktop feedback")
+    parser.add_argument("--search", metavar="TEXT", help="Search saved messages of the selected session")
+    args = parser.parse_args()
+    if args.search is not None and (not args.session or not args.search.strip()):
+        parser.error("--search requires --session and a nonempty search term")
+    try:
+        if not args.project.is_dir():
+            raise ValueError("项目目录不存在。")
+        project = workspace(args.project.resolve())
+        state = selection_path(project, args.source)
+        if args.source == "antigravity":
+            handoff = read_antigravity(args, project, state)
+            if handoff is None:
+                return 0
+        else:
+            home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").expanduser()
+            matches = sorted(sessions(home, project), reverse=True)
+            if args.list:
+                for _, path, session_id in matches:
+                    print(f"{session_id}\t{path.name}")
+                return 0
+            if args.pick:
+                previous = state.read_text().strip() if state.is_file() else ""
+                candidates = sorted(matches, key=lambda entry: entry[2] != previous)[:50]
+                rows = []
+                for updated, path, session_id in candidates:
+                    request = ""
+                    for role, message in codex_messages(path):
+                        if role == "user":
+                            request = message
+                    title = " ".join(request.split())[:85] or path.stem
+                    time = datetime.fromtimestamp(updated / 1e9).strftime("%Y-%m-%d %H:%M")
+                    rows.append((session_id, time, title))
+                args.session = choose_session(rows, "Codex", project, state)
+                if args.session is None:
+                    return 0
+            if args.session:
+                matches = [entry for entry in matches if entry[2] == args.session]
+            if not matches:
+                raise ValueError("这个工作目录没有匹配的本地 Codex 会话。")
+            _, path, args.session = matches[0]
+            handoff = codex_messages(path)
+        if args.search:
+            search_history(handoff, args.search)
+            return 0
+        prompt = make_prompt(project, *select_context(handoff))
+        command = [str(Path(__file__).resolve()), str(project), "--source", args.source,
+                   "--session", args.session, "--search", "关键词"]
+        prompt += "\n需要核对早期决定时，用具体词替换“关键词”查阅本会话原话：\n" + shlex.join(command) + "\n"
+        if args.preview:
+            print(prompt, end="")
+        else:
+            copy(prompt)
+            if args.pick:
+                try:
+                    remember_session(state, args.session)
+                except OSError as error:
+                    print(f"Agent Relay: 已复制，但无法记住本次选择：{error}", file=sys.stderr)
+            if args.notify:
+                target = "Codex" if args.source == "antigravity" else "Antigravity"
+                notify(f"已复制。切到 {target}，粘贴后发送。")
+        return 0
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Agent Relay: {error}", file=sys.stderr)
+        if args.notify:
+            notify(f"{error} 本次未复制。")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
