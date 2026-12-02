@@ -4,9 +4,11 @@
 
 用桌面快捷键在 Codex 和 Antigravity 之间接续同一个项目。Agent Relay 读取已保存在本机的会话，整理交接内容并复制到剪贴板。打开另一个 Agent，粘贴后即可从当前任务继续。
 
-Agent Relay is a local Linux tool for handing off coding sessions between Codex and Antigravity.
+Agent Relay is a local Linux and Windows tool for handing off coding sessions between Codex and Antigravity.
 
 ## 安装
+
+### Linux
 
 需要 Linux、Python 3.8 或更新版本、Git，以及和桌面会话匹配的剪贴板工具。图形会话选择器使用 `zenity`，桌面通知使用可选的 `notify-send`。
 
@@ -25,12 +27,30 @@ chmod +x agent-relay
 ./agent-relay --help
 ```
 
+### Windows
+
+需要 Windows 10/11、Python 3.8 或更新版本（需包含标准库 `tkinter`，官方安装包默认自带）以及 Git。剪贴板、图形会话选择器与桌面通知均通过系统原生能力实现，无需额外安装第三方依赖。
+
+克隆或下载解压仓库后，在 PowerShell 中运行：
+
+```powershell
+python .\agent-relay --help
+```
+
 ## 第一次交接
 
-下面以 `/home/you/projects/demo` 为示例。换成你已经在 Codex 中打开并有本地会话的项目目录。
+下面以项目目录为例（Linux 如 `/home/you/projects/demo`，Windows 如 `C:\Users\you\projects\demo`），换成你已经在 Codex 中打开并有本地会话的项目目录。
+
+Linux：
 
 ```sh
 ./agent-relay /home/you/projects/demo --pick --print
+```
+
+Windows（PowerShell）：
+
+```powershell
+python .\agent-relay "C:\Users\you\projects\demo" --pick --print
 ```
 
 在列表里选择原来的 Codex 会话。终端会显示交接预览。去掉 `--print` 就会复制到剪贴板。在 Antigravity 打开同一个项目和 Git 工作树，将交接内容粘贴到新对话并发送。
@@ -38,6 +58,8 @@ chmod +x agent-relay
 反向操作时，在命令后加上 `--source antigravity`，然后把内容粘贴到 Codex。部分 Antigravity 会话没有工作目录信息，请在选择窗口确认会话标题和目标目录。
 
 ## 绑定快捷键
+
+### Linux（GNOME）
 
 在 GNOME 打开 **设置 → 键盘 → 查看和自定义快捷键 → 自定义快捷键**，分别添加两个命令。把命令里的脚本和项目路径换成自己的绝对路径，并为每个方向设置一个空闲的组合键。
 
@@ -52,6 +74,24 @@ chmod +x agent-relay
 ```sh
 "/home/you/tools/agent-relay/agent-relay" "/home/you/projects/demo" --source antigravity --pick --notify
 ```
+
+### Windows（内置全局快捷键 / 桌面快捷方式）
+
+仓库内置了无控制台黑框的全局快捷键监听入口 `agent-relay-hotkey.pyw`，默认直接绑定两个不易冲突的快捷键：
+- **`Ctrl + Alt + 7`**：Codex → Antigravity
+- **`Ctrl + Alt + 8`**：Antigravity → Codex
+
+在 PowerShell 启动后台快捷键监听（可加入 Windows 启动项开机自启）：
+
+```powershell
+pythonw .\agent-relay-hotkey.pyw "C:\Users\you\projects\demo"
+```
+
+如需自定义按键，也可传入 `--codex-hotkey` 和 `--antigravity-hotkey`（如 `ctrl+alt+9`）。
+
+如果不希望后台常驻监听，也可以用 `agent-relay.pyw` 创建两个桌面快捷方式，在快捷方式 **属性 → 快捷键** 里设置 `Ctrl + Alt + 7` 和 `Ctrl + Alt + 8`：
+- **Codex → Antigravity**：`pythonw.exe "C:\path\to\codex-antigravity-relay\agent-relay.pyw" "C:\Users\you\projects\demo" --source codex --pick --notify`
+- **Antigravity → Codex**：`pythonw.exe "C:\path\to\codex-antigravity-relay\agent-relay.pyw" "C:\Users\you\projects\demo" --source antigravity --pick --notify`
 
 日常使用时，按快捷键、选会话、切到另一个 Agent 粘贴。上次成功复制的会话会排在列表最前。每条快捷键绑定一个项目目录，可以为常用项目分别配置。
 
@@ -73,12 +113,22 @@ Agent Relay 在本地运行，无需 API 密钥。粘贴的内容可能包含项
 
 ## 卸载
 
-删除自己添加的桌面快捷键，然后移除下载的项目目录。若要清除上次会话选择记录，可删除 `${XDG_STATE_HOME:-~/.local/state}/agent-relay`。
+删除自己添加的桌面快捷键，然后移除下载的项目目录。若要清除上次会话选择记录：
+- Linux：删除 `${XDG_STATE_HOME:-~/.local/state}/agent-relay`
+- Windows：删除 `%LOCALAPPDATA%\agent-relay`
 
 ## 测试
 
+Linux：
+
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+```
+
+Windows（PowerShell）：
+
+```powershell
+python -B -m unittest discover -s tests -v
 ```
 
 测试覆盖会话选择、取消、索引滞后、会话日志写入中断、早期约束提取和关键词回查，使用临时仓库和模拟会话数据。

@@ -14,7 +14,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
+
+IS_WINDOWS = sys.platform == "win32"
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+
+
+def normalize_path(path):
+    return Path(os.path.normcase(str(path)))
+
+
+def same_or_child_path(candidate, project):
+    norm_candidate = normalize_path(candidate)
+    norm_project = normalize_path(project)
+    return norm_candidate == norm_project or norm_project in norm_candidate.parents
 
 
 def records(path):
@@ -31,7 +45,8 @@ def records(path):
 def git(path, *args):
     return subprocess.run(
         ["git", "-C", str(path), *args], capture_output=True, text=True,
-        errors="replace", timeout=10,
+        encoding="utf-8", errors="replace", timeout=10,
+        creationflags=CREATE_NO_WINDOW,
     )
 
 
@@ -41,6 +56,8 @@ def workspace(path):
 
 
 def sessions(home, project):
+    norm_project = normalize_path(project)
+    workspace_cache = {}
     for path in (home / "sessions").rglob("rollout-*.jsonl"):
         try:
             record = next(records(path), {})
@@ -48,7 +65,12 @@ def sessions(home, project):
             if record.get("type") != "session_meta" or not metadata.get("cwd"):
                 continue
             cwd = Path(metadata["cwd"]).resolve()
-            if (cwd == project or project in cwd.parents) and workspace(cwd) == project:
+            norm_cwd = normalize_path(cwd)
+            if not same_or_child_path(cwd, project):
+                continue
+            if norm_cwd not in workspace_cache:
+                workspace_cache[norm_cwd] = normalize_path(workspace(cwd))
+            if workspace_cache[norm_cwd] == norm_project:
                 yield path.stat().st_mtime_ns, path, metadata["id"]
         except (OSError, KeyError):
             continue
@@ -170,44 +192,162 @@ def antigravity_messages(connection, session):
 
 
 def selection_path(project, source):
-    root = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state")
-    key = hashlib.sha256(os.fsencode(project)).hexdigest()
+    if os.getenv("XDG_STATE_HOME"):
+        root = Path(os.getenv("XDG_STATE_HOME"))
+    elif IS_WINDOWS:
+        root = Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    else:
+        root = Path.home() / ".local/state"
+    key = hashlib.sha256(os.fsencode(normalize_path(project))).hexdigest()
     return root / "agent-relay" / f"{source}-{key}"
+
+
+def choose_session_tk(rows, source, project):
+    import tkinter as tk
+    from tkinter import ttk
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+    selected = None
+    root = tk.Tk()
+    root.title("Agent Relay")
+    root.geometry("860x480")
+    root.minsize(640, 360)
+
+    frame = ttk.Frame(root, padding=12)
+    frame.pack(fill=tk.BOTH, expand=True)
+
+    header = ttk.Label(
+        frame,
+        text=f"目标工作目录：{project}\n上次成功交接的会话排在最前。",
+        justify=tk.LEFT,
+    )
+    header.pack(anchor=tk.W, pady=(0, 8))
+
+    tree_frame = ttk.Frame(frame)
+    tree_frame.pack(fill=tk.BOTH, expand=True)
+
+    columns = ("source", "title", "updated")
+    tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="browse")
+    tree.heading("source", text="来源")
+    tree.heading("title", text="会话")
+    tree.heading("updated", text="更新时间")
+    tree.column("source", width=96, minwidth=80, stretch=False)
+    tree.column("title", width=560, minwidth=240, stretch=True)
+    tree.column("updated", width=156, minwidth=120, stretch=False)
+
+    scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=tree.yview)
+    tree.configure(yscrollcommand=scrollbar.set)
+    tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    for session, updated, title in rows:
+        tree.insert("", tk.END, iid=session, values=(source, title, updated))
+
+    first_id = rows[0][0]
+    tree.selection_set(first_id)
+    tree.focus(first_id)
+
+    def confirm(_event=None):
+        nonlocal selected
+        current = tree.selection()
+        if current:
+            selected = current[0]
+            root.destroy()
+
+    def cancel(_event=None):
+        nonlocal selected
+        selected = None
+        root.destroy()
+
+    buttons = ttk.Frame(frame)
+    buttons.pack(fill=tk.X, pady=(10, 0))
+    ttk.Button(buttons, text="取消", command=cancel).pack(side=tk.RIGHT, padx=(8, 0))
+    ttk.Button(buttons, text="确认交接", command=confirm).pack(side=tk.RIGHT)
+
+    tree.bind("<Double-1>", confirm)
+    root.bind("<Return>", confirm)
+    root.bind("<Escape>", cancel)
+    root.protocol("WM_DELETE_WINDOW", cancel)
+
+    root.deiconify()
+    root.lift()
+    root.attributes("-topmost", True)
+    root.focus_force()
+    tree.focus_set()
+    root.after(150, lambda: root.attributes("-topmost", False))
+    root.mainloop()
+    return selected
 
 
 def choose_session(rows, source, project, state):
     if not rows:
         raise ValueError("没有可选择的本地会话。")
-    if not shutil.which("zenity"):
-        raise ValueError("会话选择窗口需要 zenity。也可以用 --list 和 --session ID。")
-    previous = state.read_text().strip() if state.is_file() else ""
+    previous = state.read_text(encoding="utf-8").strip() if state.is_file() else ""
     if previous:
         rows = sorted(rows, key=lambda row: row[0] != previous)
+    candidates = rows[:50]
+    valid_ids = {row[0] for row in candidates}
+
+    picker_cmd = os.getenv("AGENT_RELAY_PICKER_CMD")
+    if picker_cmd:
+        command = [*json.loads(picker_cmd), "--", *(
+            item for session, updated, title in candidates for item in (session, source, title, updated)
+        )]
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", creationflags=CREATE_NO_WINDOW)
+        if result.returncode == 1 and not result.stderr.strip():
+            return None
+        if result.returncode:
+            raise ValueError("无法打开会话选择窗口。请从桌面快捷键启动。")
+        selected = result.stdout.strip()
+        if selected not in valid_ids:
+            raise ValueError("选择器返回了未知的会话 ID。")
+        return selected
+
+    if IS_WINDOWS:
+        try:
+            selected = choose_session_tk(candidates, source, project)
+        except Exception as error:
+            raise ValueError(f"无法打开会话选择窗口：{error}") from error
+        if selected is None:
+            return None
+        if selected not in valid_ids:
+            raise ValueError("选择器返回了未知的会话 ID。")
+        return selected
+
+    if not shutil.which("zenity"):
+        raise ValueError("会话选择窗口需要 zenity。也可以用 --list 和 --session ID。")
     command = [
         "zenity", "--list", "--title=Agent Relay", "--width=820", "--height=450",
         f"--text=目标工作目录：{project}\n上次成功交接的会话排在最前。",
         "--column=ID", "--column=来源", "--column=会话", "--column=更新时间",
         "--hide-column=1", "--print-column=1", "--",
     ]
-    for session, updated, title in rows[:50]:
+    for session, updated, title in candidates:
         command.extend((session, source, title, updated))
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode == 1 and not result.stderr.strip():
         return None
     if result.returncode:
         raise ValueError("无法打开会话选择窗口。请从桌面快捷键启动。")
     selected = result.stdout.strip()
-    if selected not in {row[0] for row in rows[:50]}:
+    if selected not in valid_ids:
         raise ValueError("选择器返回了未知的会话 ID。")
     return selected
 
 
 def remember_session(state, session):
     state.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=state.parent, delete=False) as temporary:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state.parent, delete=False) as temporary:
         path = Path(temporary.name)
     try:
-        path.write_text(session + "\n")
+        path.write_text(session + "\n", encoding="utf-8")
         path.replace(state)
     finally:
         path.unlink(missing_ok=True)
@@ -260,7 +400,78 @@ def make_prompt(project, request, older, messages):
     return "\n\n".join(sections) + "\n"
 
 
+def copy_windows_clipboard(prompt):
+    import ctypes
+    from ctypes import wintypes
+
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+    data = prompt.encode("utf-16-le") + b"\x00\x00"
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not handle:
+        raise ValueError("无法分配 Windows 剪贴板内存。")
+
+    pointer = kernel32.GlobalLock(handle)
+    if not pointer:
+        kernel32.GlobalFree(handle)
+        raise ValueError("无法锁定 Windows 剪贴板内存。")
+    try:
+        ctypes.memmove(pointer, data, len(data))
+    finally:
+        kernel32.GlobalUnlock(handle)
+
+    opened = False
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        kernel32.GlobalFree(handle)
+        raise ValueError("无法打开 Windows 剪贴板，可能正被其他程序占用。")
+
+    try:
+        if not user32.EmptyClipboard():
+            raise ValueError("无法清空 Windows 剪贴板。")
+        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+            raise ValueError("写入 Windows 剪贴板失败。")
+        handle = None
+    finally:
+        user32.CloseClipboard()
+        if handle:
+            kernel32.GlobalFree(handle)
+
+
 def copy(prompt):
+    clipboard_file = os.getenv("AGENT_RELAY_CLIPBOARD_FILE")
+    if clipboard_file:
+        Path(clipboard_file).write_text(prompt, encoding="utf-8")
+        return
+    if IS_WINDOWS:
+        copy_windows_clipboard(prompt)
+        return
     if os.getenv("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
         command = ["wl-copy"]
     elif os.getenv("DISPLAY") and shutil.which("xclip"):
@@ -268,10 +479,38 @@ def copy(prompt):
     else:
         raise ValueError("找不到桌面剪贴板。Wayland 需要 wl-copy，X11 需要 xclip。可用 --print 预览。")
     # The clipboard owner can stay alive after the command returns.
-    subprocess.run(command, input=prompt, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(command, input=prompt, text=True, encoding="utf-8",
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
 
 def notify(message):
+    if IS_WINDOWS:
+        powershell = shutil.which("powershell") or shutil.which("pwsh")
+        if not powershell:
+            return
+        script = (
+            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;"
+            "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null;"
+            "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;"
+            "$t = $xml.CreateElement('toast'); $v = $xml.CreateElement('visual'); "
+            "$b = $xml.CreateElement('binding'); $b.SetAttribute('template','ToastGeneric'); "
+            "$x1 = $xml.CreateElement('text'); $x1.InnerText = 'Agent Relay'; "
+            "$x2 = $xml.CreateElement('text'); $x2.InnerText = $env:AGENT_RELAY_NOTIFY_MSG; "
+            "$b.AppendChild($x1)|Out-Null; $b.AppendChild($x2)|Out-Null; "
+            "$v.AppendChild($b)|Out-Null; $t.AppendChild($v)|Out-Null; $xml.AppendChild($t)|Out-Null; "
+            "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Windows.PowerShell').Show($toast)"
+        )
+        env = dict(os.environ, AGENT_RELAY_NOTIFY_MSG=message)
+        try:
+            subprocess.Popen(
+                [powershell, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError:
+            pass
+        return
     if shutil.which("notify-send"):
         subprocess.run(["notify-send", "Agent Relay", message], check=False)
 
@@ -307,7 +546,7 @@ def main():
                     print(f"{session_id}\t{path.name}")
                 return 0
             if args.pick:
-                previous = state.read_text().strip() if state.is_file() else ""
+                previous = state.read_text(encoding="utf-8").strip() if state.is_file() else ""
                 candidates = sorted(matches, key=lambda entry: entry[2] != previous)[:50]
                 rows = []
                 for updated, path, session_id in candidates:
@@ -316,8 +555,8 @@ def main():
                         if role == "user":
                             request = message
                     title = " ".join(request.split())[:85] or path.stem
-                    time = datetime.fromtimestamp(updated / 1e9).strftime("%Y-%m-%d %H:%M")
-                    rows.append((session_id, time, title))
+                    updated_at = datetime.fromtimestamp(updated / 1e9).strftime("%Y-%m-%d %H:%M")
+                    rows.append((session_id, updated_at, title))
                 args.session = choose_session(rows, "Codex", project, state)
                 if args.session is None:
                     return 0
@@ -331,9 +570,18 @@ def main():
             search_history(handoff, args.search)
             return 0
         prompt = make_prompt(project, *select_context(handoff))
-        command = [str(Path(__file__).resolve()), str(project), "--source", args.source,
-                   "--session", args.session, "--search", "关键词"]
-        prompt += "\n需要核对早期决定时，用具体词替换“关键词”查阅本会话原话：\n" + shlex.join(command) + "\n"
+        if IS_WINDOWS:
+            python_exe = Path(sys.executable)
+            if python_exe.name.lower() == "pythonw.exe" and (python_exe.parent / "python.exe").is_file():
+                python_exe = python_exe.parent / "python.exe"
+            command = [str(python_exe), str(Path(__file__).resolve()), str(project),
+                       "--source", args.source, "--session", args.session, "--search", "关键词"]
+            search_cmd = subprocess.list2cmdline(command)
+        else:
+            command = [str(Path(__file__).resolve()), str(project), "--source", args.source,
+                       "--session", args.session, "--search", "关键词"]
+            search_cmd = shlex.join(command)
+        prompt += "\n需要核对早期决定时，用具体词替换“关键词”查阅本会话原话：\n" + search_cmd + "\n"
         if args.preview:
             print(prompt, end="")
         else:
@@ -351,6 +599,12 @@ def main():
         print(f"Agent Relay: {error}", file=sys.stderr)
         if args.notify:
             notify(f"{error} 本次未复制。")
+        if IS_WINDOWS and (sys.stderr is None or os.getenv("AGENT_RELAY_GUI") == "1"):
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(None, f"{error}\n本次未复制。", "Agent Relay", 0x30)
+            except Exception:
+                pass
         return 1
 
 
