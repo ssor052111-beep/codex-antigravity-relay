@@ -1,10 +1,14 @@
 # Codex Antigravity Relay
 
-**Codex 和 Antigravity 任务接力**
+在 Windows 和 Linux 上，把同一个项目的任务从 Codex 接到 Antigravity，也可以反向接力。选中已保存的本地会话，Relay 会把最后一条请求、近期对话和 Git 状态整理到剪贴板。切到另一个工具，在同一项目的新对话里粘贴即可继续。
 
-用桌面快捷键在 Codex 和 Antigravity 之间接续同一个项目。Agent Relay 读取已保存在本机的会话，整理交接内容并复制到剪贴板。打开另一个 Agent，粘贴后即可从当前任务继续。
+Hand off a coding task between Codex and Antigravity on Windows or Linux. Pick a saved local session, copy its context, and paste it into the other agent.
 
-Agent Relay is a local Linux and Windows tool for handing off coding sessions between Codex and Antigravity.
+[Windows 快速开始](#windows) · [Linux 安装](#linux) · [最新预览版](https://github.com/ssor052111-beep/codex-antigravity-relay/releases)
+
+![Windows 演示：选择 Codex 会话并查看生成的交接内容](docs/windows-handoff-demo.gif)
+
+演示使用 Windows 会话选择器和模拟会话，最后一幕为示例粘贴界面。
 
 ## 安装
 
@@ -77,7 +81,7 @@ python .\agent-relay "C:\Users\you\projects\demo" --pick --print
 
 ### Windows（内置全局快捷键 / 桌面快捷方式）
 
-仓库内置了无控制台黑框的全局快捷键监听入口 `agent-relay-hotkey.pyw`，默认直接绑定两个不易冲突的快捷键：
+仓库内置了无控制台黑框的全局快捷键监听入口 `agent-relay-hotkey.pyw`，默认绑定两个快捷键：
 - **`Ctrl + Alt + 7`**：Codex → Antigravity
 - **`Ctrl + Alt + 8`**：Antigravity → Codex
 
