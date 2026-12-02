@@ -10,6 +10,8 @@ Hand off a coding task between Codex and Antigravity on Windows or Linux. Pick a
 
 演示使用 Windows 会话选择器和模拟会话，最后一幕为示例粘贴界面。
 
+[下载 39 秒中文有声演示（MP4）](https://github.com/ssor052111-beep/codex-antigravity-relay/releases/download/v0.2.0/relay-douyin-yunxi.mp4)
+
 ## 安装
 
 ### Linux
